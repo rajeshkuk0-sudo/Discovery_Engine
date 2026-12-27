@@ -1,5 +1,5 @@
 import json, time
-from typing import List, Literal
+from typing import Literal
 import pandas as pd
 import streamlit as st
 from google import genai
@@ -53,18 +53,32 @@ def tag_batch(client, rows):
                 model=MODEL, contents=json.dumps(rows, ensure_ascii=False),
                 config=types.GenerateContentConfig(
                     system_instruction=PROMPT, temperature=0,
-                    response_mime_type="application/json", response_schema=List[Tag]))
+                    response_mime_type="application/json", response_schema=list[Tag]))
             return [t.model_dump() for t in r.parsed]
         except Exception:
             if attempt == 2: raise
             time.sleep(20)
 
-st.set_page_config(page_title="Settle-up Discovery Engine", layout="wide")
-st.title("Why do shared expenses stay open?")
-st.write("Upload a CSV with columns id, source, text. Do not include names or payment details.")
-st.download_button("Download CSV template", "id,source,text\n", "template.csv")
+st.set_page_config(page_title="Settle-up Discovery Engine", page_icon="🔮", layout="wide")
+st.markdown("""<style>
+.hero{padding:28px;border-radius:18px;margin-bottom:18px;color:#fff;
+ background:linear-gradient(120deg,#4C1D95,#7E22CE,#6D28D9);background-size:200% 200%;animation:flow 8s ease infinite}
+.hero h1{color:#fff;margin:0;padding:0}
+@keyframes flow{0%,100%{background-position:0% 50%}50%{background-position:100% 50%}}
+[data-testid="stMetric"]{background:#25143F;border:1px solid #7E22CE;border-radius:14px;padding:14px;transition:transform .2s}
+[data-testid="stMetric"]:hover{transform:translateY(-4px)}
+.stButton button,.stDownloadButton button{border-radius:30px;border:1px solid #A855F7;transition:transform .2s,box-shadow .2s}
+.stButton button:hover,.stDownloadButton button:hover{transform:scale(1.04);box-shadow:0 0 18px #A855F7}
+.loader{text-align:center;padding:24px;color:#F3EEFF}
+.orb{width:70px;height:70px;margin:0 auto 14px;border-radius:50%;border:7px solid #3B1D63;
+ border-top-color:#C084FC;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+</style>
+<div class="hero"><h1>🔮 Why do shared expenses stay open?</h1>
+Upload comments, let AI tag them, then explore the patterns.</div>""", unsafe_allow_html=True)
 
-up = st.file_uploader("Comments CSV", type="csv")
+st.download_button("⬇️ CSV template", "id,source,text\n", "template.csv")
+up = st.file_uploader("Upload a CSV with columns id, source, text (no names or payment details)", type="csv")
 if up:
     df = pd.read_csv(up, dtype=str).fillna("")
     if not {"id","source","text"} <= set(df.columns):
@@ -74,54 +88,73 @@ if up:
     df = df[df.text.str.strip() != ""].drop_duplicates("text")
     if len(df) > 500:
         st.warning("Only the first 500 rows are analysed."); df = df.head(500)
-    if st.button("Analyse comments"):
+    st.info(f"{len(df)} comments ready.")
+    if st.button("✨ Analyse comments", type="primary"):
         client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
-        tags, bar = [], st.progress(0.0)
+        tags, loader, bar = [], st.empty(), st.progress(0.0)
         rows = df[["id","text"]].to_dict("records")
         try:
             for i in range(0, len(rows), 20):
+                loader.markdown(f'<div class="loader"><div class="orb"></div>Reading comments {i+1} to '
+                                f'{min(i+20,len(rows))} of {len(rows)}…</div>', unsafe_allow_html=True)
                 tags += tag_batch(client, rows[i:i+20])
                 bar.progress(min(1.0, (i+20)/len(rows)))
         except Exception as e:
+            loader.empty()
             st.error(f"The AI request failed. Check the key, model and quota. {e}"); st.stop()
+        loader.empty()
         out = df.merge(pd.DataFrame(tags).drop_duplicates("id"), on="id", how="left")
         out["quote_found"] = [isinstance(q,str) and bool(q) and q in t for q,t in zip(out.quote,out.text)]
         st.session_state.out = out
+        st.toast("Analysis complete", icon="🎉")
 
 if "out" in st.session_state:
     out = st.session_state.out
     rel = out[out.relevant == True]
-    st.write(f"{len(rel)} relevant of {len(out)} items. {int(out.relevant.isna().sum())} were not tagged.")
+    a, b, c, d = st.columns(4)
+    a.metric("Comments", len(out))
+    b.metric("Relevant", len(rel))
+    c.metric("Slow or still open", int(rel.speed.isin(["over_7_days","still_open"]).sum()))
+    d.metric("Not tagged", int(out.relevant.isna().sum()))
     st.caption("Counts are mentions in this sample, not the share of all users.")
-    if len(rel):
-        st.subheader("Compare opportunity areas")
-        summary = rel.groupby("reason").agg(
+    t1, t2, t3, t4 = st.tabs(["📊 Opportunities","🧩 Patterns","💬 Evidence","✅ Golden set"])
+    with t1:
+        groups = st.multiselect("Filter by group", sorted(rel.group.unique()), placeholder="All groups")
+        view = rel[rel.group.isin(groups)] if groups else rel
+        summary = view.groupby("reason").agg(
             mentions=("id","count"),
             slow_or_open=("speed", lambda s: s.isin(["over_7_days","still_open"]).sum()),
             speed_unknown=("speed", lambda s: (s=="unknown").sum()),
             sources=("source","nunique")).sort_values("mentions", ascending=False)
-        st.dataframe(summary)
-        st.bar_chart(summary.mentions)
-        for col, name in [("group","By group type"),("method","By payment method"),("speed","By speed")]:
-            st.subheader(name)
-            st.dataframe(pd.crosstab(rel.reason, rel[col]))
-        st.subheader("Evidence")
-        pick = st.selectbox("Reason", summary.index)
-        st.dataframe(rel[rel.reason==pick][["source","quote","quote_found","unmet_need","text"]], hide_index=True)
-    st.download_button("Download all tags", out.to_csv(index=False), "tags.csv")
-
-    st.subheader("Check against your golden set")
-    gold = st.file_uploader("CSV with columns id, group, reason (your own labels)", type="csv")
-    if gold:
-        g = pd.read_csv(gold, dtype=str).fillna("")
-        if not {"id","group","reason"} <= set(g.columns):
-            st.error("The golden CSV needs the columns id, group and reason.")
+        if len(summary):
+            st.bar_chart(summary.mentions, color="#A855F7", horizontal=True)
+            st.dataframe(summary, width="stretch")
         else:
-            m = g.merge(out[["id","text","group","reason"]], on="id", suffixes=("_mine","_ai"))
-            if len(m):
-                for c in ["group","reason"]:
-                    hit = m[c+"_mine"].str.strip().str.lower() == m[c+"_ai"]
-                    st.metric(f"Agreement on {c}", f"{hit.sum()} of {len(m)}")
-                    st.dataframe(m[~hit], hide_index=True)
+            st.write("No relevant comments to show.")
+    with t2:
+        col = st.radio("Compare reasons by", ["group","method","speed"], horizontal=True)
+        if len(rel):
+            st.dataframe(pd.crosstab(rel.reason, rel[col]), width="stretch")
+    with t3:
+        if len(rel):
+            pick = st.selectbox("Reason", sorted(rel.reason.unique()))
+            for _, r in rel[rel.reason==pick].head(20).iterrows():
+                with st.expander(f"{r.source} · {r.group} · {r.text[:70]}"):
+                    st.write(r.text)
+                    st.caption(f"Quote found in text: {'yes' if r.quote_found else 'no'} | Unmet need: {r.unmet_need or 'not stated'}")
+        st.download_button("⬇️ Download all tags", out.to_csv(index=False), "tags.csv")
+    with t4:
+        gold = st.file_uploader("CSV with columns id, group, reason (your own labels)", type="csv")
+        if gold:
+            g = pd.read_csv(gold, dtype=str).fillna("")
+            if not {"id","group","reason"} <= set(g.columns):
+                st.error("The golden CSV needs the columns id, group and reason.")
             else:
-                st.error("No ids match the analysed comments.")
+                m = g.merge(out[["id","text","group","reason"]], on="id", suffixes=("_mine","_ai"))
+                if len(m):
+                    for c in ["group","reason"]:
+                        hit = m[c+"_mine"].str.strip().str.lower() == m[c+"_ai"]
+                        st.metric(f"Agreement on {c}", f"{hit.sum()} of {len(m)}")
+                        st.dataframe(m[~hit], hide_index=True)
+                else:
+                    st.error("No ids match the analysed comments.")
