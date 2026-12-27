@@ -52,11 +52,12 @@ def tag_batch(client, rows):
             r = client.models.generate_content(
                 model=MODEL, contents=json.dumps(rows, ensure_ascii=False),
                 config=types.GenerateContentConfig(
-                    system_instruction=PROMPT, temperature=0,
+                    system_instruction=PROMPT, thinking_config=types.ThinkingConfig(thinking_level="low"),
                     response_mime_type="application/json", response_schema=list[Tag]))
             return [t.model_dump() for t in r.parsed]
-        except Exception:
+        except Exception as err:
             if attempt == 2: raise
+            st.toast(f"Retrying after an error: {str(err)[:120]}")
             time.sleep(20)
 
 st.set_page_config(page_title="Settle-up Discovery Engine", page_icon="🔮", layout="wide")
